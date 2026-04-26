@@ -1,0 +1,370 @@
+import math
+import pyaudio
+import socket
+import time
+import numpy as np
+from scipy import signal       
+import scipy.io
+import scipy.spatial
+import itertools
+import matplotlib.pyplot as plt
+import sys
+import csv
+from threading import Thread
+
+azimuth = 0     # azimuth is angle around head (in degrees)
+elevation = 0   # elevation is angle up and over the head (in degrees)
+screen_width = 1200     # width of pygame interface (in pixels) 
+screen_height = 800     # height of pygame interface (in pixels) 
+compass_size = 400      # length of compass section in pygame interface (in pixels) 
+
+hostname = socket.gethostname()
+ip = socket.gethostbyname(hostname)
+print(ip)
+port = 8080
+bs = 1024
+
+cdata = [['Test Subject ID', 'Test Number', 'Round Number', 'Guessed Angle', 'Actual Angle', 'Time Taken']]
+sdata = [['Test Subject ID', 'Test Number', 'Audio On?', 'Maze Number', 'Optimal Distance', 'Actual Distance', 'Optimal Time', 'Actual Time']]
+
+PyAudio = pyaudio.PyAudio   # pyaudio loaded
+BR = 44100  # bit rate of audio
+FR = 2000   # frequency of square wave user hears
+
+# hrirs from CIPIC database (in this case, subject 44's hrirs) are loaded
+hrir = scipy.io.loadmat('CIPIC_hrtf_database/standard_hrir_database/subject_044/hrir_final.mat')
+hrir_l_set = np.array(hrir['hrir_l'])  # Left ear HRIRs.
+hrir_r_set = np.array(hrir['hrir_r'])  # Right ear HRIRs.
+
+AZIMUTH_ANGLES = [
+    -80, -65, -55, -45, -40, -35, -30, -25, -20, -15, -10, -5, 0, 5, 10, 15,
+    20, 25, 30, 35, 40, 45, 55, 65, 80
+]
+ELEVATION_ANGLES = [0, 180]
+
+# Create a list of all possible (azimuth, elevation) points
+POINTS = np.array(list(itertools.product(AZIMUTH_ANGLES, ELEVATION_ANGLES)))
+
+# Create dictionaries to map angles to indices
+AZ = dict(zip(AZIMUTH_ANGLES, np.arange(len(AZIMUTH_ANGLES))))
+EL = dict(zip(ELEVATION_ANGLES, np.arange(len(ELEVATION_ANGLES))))
+
+# function reads serial data and decodes it as an integer
+class Server:
+    def __init__(self, address, port, bs, id):
+        self.address = address
+        self.port = port
+        self.bs = bs
+        self.id = id
+        self.UDPServerSocket = socket.socket(family=socket.AF_INET, type = socket.SOCK_DGRAM)
+
+        self.stopped = False
+        self.dreset = False
+        self.creset = False
+        self.sreset = False
+        self.reset = False
+        self.canstart = False
+
+        self.ctestnum = 1
+        self.stestnum = 1
+        self.cdata =  [['Test Subject ID', 'Test Number', 'Round Number', 'Guessed Angle', 'Actual Angle', 'Time Taken']]
+        self.sdata =  [['Test Subject ID', 'Test Number', 'Audio On?', 'Maze Number', 'Optimal Distance', 'Actual Distance', 'Optimal Time', 'Actual Time']]
+
+    def readSer(self):
+        self.mes = 0
+        index = 2
+        while (True):
+            if self.stopped:
+                return
+            bytesAddressPair = self.UDPServerSocket.recvfrom(self.bs)
+            self.data = bytesAddressPair[0]
+
+            self.mes = self.data.decode().strip()
+
+            if (self.dreset):
+                if (self.mes == "66666"):
+                    self.reset = False
+
+            if (self.creset):
+                if (self.mes == "44444"):
+                    self.ctestnum = self.ctestnum + 1
+                    self.reset = False
+                else:
+                    self.cdata[0][index] = self.mes
+                    index = index + 1
+                    if (index == 6):
+                        with open('TestResults/ContinuousResults.csv', "a", encoding="utf-8") as f:
+                            self.cdata[0][0] = self.id
+                            self.cdata[0][1] = self.ctestnum
+                            writer = csv.writer(f)
+                            writer.writerows(self.cdata)
+                        index = 2              
+
+            if (self.sreset):
+                if (self.mes == "22222"):
+                    with open('TestResults/SimResults.csv', "a", encoding="utf-8") as f:
+                        self.sdata[0][0] = self.id
+                        self.sdata[0][1] = self.stestnum
+                        writer = csv.writer(f)
+                        writer.writerows(self.sdata)
+                    self.stestnum = self.stestnum + 1
+                    self.reset = False
+                else:
+                    self.sdata[0][index] = self.mes
+                    index = index + 1
+
+            if self.mes == "88888":
+                self.stopped = True
+                self.reset = False
+
+            elif self.mes == "77777":
+                self.reset = True
+                self.dreset = True
+                self.canstart = False
+
+            elif self.mes == "55555":
+                self.reset = True
+                self.creset = True
+                self.canstart = False
+            
+            elif self.mes == "33333":
+                self.reset = True
+                self.sreset = True
+                self.canstart = False
+
+            elif self.mes == "99999":
+                self.canstart = True
+            
+            if self.reset == False:
+                self.dreset = False
+                self.sreset = False
+                self.creset = False
+                index = 2
+
+
+    def getSer(self):
+        return self.mes
+    
+    def getOrient(self):
+            self.orient = int(self.mes) % 1000
+            if self.orient > 360:
+                self.orient = (self.orient + 640) % 360
+            return self.orient
+    
+    def getDistance(self):
+        dist = 0
+        if (self.reset != True):
+            dist = int(int(self.mes) / 1000)
+        return dist
+    
+    def start(self):
+        self.UDPServerSocket.bind((self.address, self.port))
+        self.thread1 = Thread(target=self.readSer, args=())
+        self.thread1.daemon = True
+        self.thread1.start()
+        return self
+
+    def stop(self):
+        self.stopped = True
+        self.thread1.join()
+        return self
+    
+    def getReset(self):
+        return self.reset
+    
+    def getStart(self):
+        return self.canstart
+    
+    def getStop(self):
+        return self.stopped
+
+
+# function initializes pygame and pyaudio systems
+def initialize():
+    p = PyAudio()
+    stream = p.open(format=p.get_format_from_width(1, unsigned=False), channels = 2, rate = BR, output = True)
+
+    return p, stream
+
+# Create a triangulation for interpolating HRIR data.
+def create_triangulation(points):
+    triangulation = scipy.spatial.Delaunay(points)
+    return triangulation
+
+# Calculate the inverse of T matrices for all triangles.
+def calculate_T_inv(triang, points):
+    A = points[triang.simplices][:,0,:]
+    B = points[triang.simplices][:,1,:]
+    C = points[triang.simplices][:,2,:]
+
+    T = np.empty((2*A.shape[0], A.shape[1]))
+    T[::2,:] = A - C
+    T[1::2,:] = B - C
+    T = T.reshape(-1, 2, 2)
+    T_inv = np.linalg.inv(T)
+    return T_inv
+
+# Interpolate HRIRs for given azimuth and elevation.
+def interp_hrir(triang, points, T_inv, hrir_l_set, hrir_r_set, azimuth, elevation):
+    position = [azimuth, elevation]
+    triangle = triang.find_simplex(position)
+    if triangle == -1:
+        # Clamp values if outside triangulation.
+        azimuth = np.clip(azimuth, min(AZIMUTH_ANGLES), max(AZIMUTH_ANGLES))
+        elevation = np.clip(elevation, min(ELEVATION_ANGLES), max(ELEVATION_ANGLES))
+        position = [azimuth, elevation]
+        triangle = triang.find_simplex(position)
+        if triangle == -1:
+            raise ValueError("Position out of bounds even after clamping.")
+    vert = points[triang.simplices[triangle]]
+
+    X = position - vert[2]
+    g = np.dot(X, T_inv[triangle])
+    g_1, g_2 = g
+    g_3 = 1 - g_1 - g_2
+
+    idx_a = (AZ[vert[0][0]], EL[vert[0][1]])
+    idx_b = (AZ[vert[1][0]], EL[vert[1][1]])
+    idx_c = (AZ[vert[2][0]], EL[vert[2][1]])
+
+    hrir_l = g_1 * hrir_l_set[idx_a] + g_2 * hrir_l_set[idx_b] + g_3 * hrir_l_set[idx_c]
+    hrir_r = g_1 * hrir_r_set[idx_a] + g_2 * hrir_r_set[idx_b] + g_3 * hrir_r_set[idx_c]
+    return hrir_l, hrir_r
+
+# Gets serial data and slider data to find orientation for sound spatialization
+def getOrientation(slidePos1, slidePos2, slider1, slider2, btConnect):
+    num = btConnect.getMes()
+    slidePos1[0] = slider1.getValue()
+    slidePos2[0] = slider2.getValue()
+    orientation = 360-int(int(num) % 360)
+    return orientation
+
+# Creates square wave with white noise that has a duration based on the duration slider
+def makeWave(beepTime, angle):
+    
+    # Array of time values created
+    t = np.linspace(0, beepTime, int(BR*beepTime), endpoint=False)
+    detune = ((180 - abs(angle - 180)) / 7200) + 1
+
+    # White Noise generation
+    rand = np.random.normal(1, 0.001, t.size)
+
+    # Array of magnitude of audio signal created
+    yl1 = np.where(t < (beepTime)/1.35, signal.square(2 * np.pi * FR * t) * rand, 0)
+    yl2 = np.where(t < (beepTime)/1.35, signal.square(2 * np.pi * FR * t * 2/3 / (1)) * rand * 0.3, 0)
+    yl3 = np.where(t < (beepTime)/1.35, signal.square(2 * np.pi * FR * t * 4/5 / (1)) * rand * 0.1, 0)
+    yl = yl1 + yl2 + yl3
+  
+    data = yl.astype(np.float32)
+
+    return t, data
+
+# Used to find azimuth angle closest to orientation angle
+def findNear(array, value):
+    array = np.asarray(array)
+    i = (np.abs(array - value).argmin())
+    return array[i]
+
+# Tranforms orientation angle (from 0 to 360 degrees) into a azimuth and elevation coordinate
+def getPos(angle):
+    if angle > 270:
+        el = 0
+        angle = angle - 360
+    elif angle < 90:
+        el = 0
+    elif angle >= 90 and angle <= 270:
+        el = 180
+        angle = -(angle - 180)
+    else:
+        el = 0
+        angle = 0
+    azi = findNear(AZIMUTH_ANGLES, angle)
+    return el, azi
+
+if __name__ == "__main__":
+
+    TRI = create_triangulation(POINTS)
+    T_INV = calculate_T_inv(TRI, POINTS)
+
+    slidePos1 = [0]
+    slidePos2 = [0]
+
+    p, stream= initialize()
+
+    angle = 0
+
+    print("Type in ID: ")
+    id = input()
+
+    UDPServer = Server(ip, port, bs, id).start()
+
+    while(UDPServer.getStop() != True):
+        # Once everything is initialized, program enters loop where sound is generated in real time
+            # Timer begins
+        itime = time.perf_counter()
+        t1 = itime
+        soundData = np.empty(0, dtype=np.int8)
+        beepTime = 0
+        print(UDPServer.getSer())
+        while(UDPServer.getReset() != True and UDPServer.getStop() != True and UDPServer.getStart()):
+            # Slider and Serial data retrieved and used to get azimuth/elevation coordinates and sound duration
+            angle = UDPServer.getOrient()
+            orientation = angle
+            elevation, azimuth = getPos(angle)
+            print(f"Angle: {angle}")
+            print(f"Elevation: {elevation}, Azimuth: {azimuth}")
+            message = UDPServer.getSer()
+            print(message)
+            distance = (UDPServer.getDistance())
+            beepTime = round((math.sqrt(distance/ 5000)) + 0.15, 2)
+
+            # "If Statement" entered once previous beep ends
+            if(time.perf_counter() - t1 > beepTime):
+                t1 = time.perf_counter()
+
+                # hrirs for specific coordinate retrieved, and unspatialized audio created
+                hrir_l, hrir_r = interp_hrir(TRI, POINTS, T_INV, hrir_l_set, hrir_r_set, azimuth, elevation)
+                t, soundData = makeWave(beepTime, angle)
+
+                # Convolution between hrir and audio creates spatial audio
+                s = time.perf_counter()
+                out_l = np.convolve(soundData, hrir_l)
+                out_r = np.convolve(soundData, hrir_r)
+
+                # Left Audio Data truncated or padded based on length of spatial audio data
+                total_samples = int(beepTime * BR)
+                if len(out_l) > total_samples:
+                    out_l = out_l[:total_samples]
+                elif len(out_l) < total_samples:
+                    outl_l = np.pad(soundData, (0, total_samples - len(out_l)), 'constant')
+
+                # Right Audio Data truncated or padded based on length of spatial audio data
+                total_samples = int(beepTime * BR)
+                if len(out_r) > total_samples:
+                    out_r = out_r[:total_samples]  
+                elif len(out_r) < total_samples:
+                    outl_r = np.pad(soundData, (0, total_samples - len(out_r)), 'constant')    
+
+                # Volume of audio data scaled
+                max_val = max(np.max(np.abs(out_l)), np.max(np.abs(out_r)))
+                if distance == 0:
+                    scaling_factor = 0
+                else:
+                    scaling_factor = 40/(max_val ** 0.5)
+                out_ln = out_l*scaling_factor
+                out_rn = out_r*scaling_factor
+
+                # Audio data transferred to form usable for PyAudio streaming
+                output = np.empty((int(len(out_l)) * 2), dtype=np.int8)
+                output[0::2] = out_ln.astype(np.int8)
+                output[1::2] = out_rn.astype(np.int8)
+
+                # Audio stream outputed
+                stream.write(output)
+
+    # Once ctrl c is pressed code terminates
+    stream.stop_stream()
+    stream.close()
+    p.terminate()
+    UDPServer.stop()
+    sys.exit()
